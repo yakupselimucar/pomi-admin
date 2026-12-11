@@ -631,6 +631,29 @@ textarea {
   color: var(--text);
 }
 
+.announcement-image,
+.image-preview {
+  display: block;
+  width: 100%;
+  max-width: 480px;
+  height: auto;
+  background: var(--soft);
+  border: 2px solid var(--line);
+  border-radius: 10px;
+}
+
+/* Dosya seçici esner, "Görseli kaldır" yanında kalır. */
+.image-field .actions {
+  align-items: center;
+}
+
+.image-field input[type="file"] {
+  flex: 1 1 220px;
+  min-width: 0;
+  font: inherit;
+  color: var(--text);
+}
+
 .meta {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));

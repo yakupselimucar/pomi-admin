@@ -27,8 +27,11 @@ ana repoda: `pomi/docs/MODERATION.md`.
   30 gün / kalıcı, gerekçe zorunlu ve kullanıcıya gösterilir) · yasağı kaldır.
 - **Duyurular:** uygulamadaki sayaç ekranının yan rayından (zil) açılan
   yenilikler sayfası. Tür (yeni özellik / güncelleme / etkinlik), TR başlık +
-  metin zorunlu, EN opsiyonel; duyuru saati ileri bir tarih seçilirse o ana
-  kadar gizli kalır. Push gönderilmez, okunmamış rozeti cihazda tutulur.
+  metin zorunlu; diğer diller **DeepL ile otomatik çevrilir** (yayınlarken ya
+  da "Çevirileri önizle" ile; elle yazılan çevirilere dokunulmaz). İsteğe bağlı
+  **görsel** eklenir (tarayıcıda 1200 px WebP'ye küçülür). Push gönderilmez,
+  okunmamış rozeti cihazda tutulur. Kurulum ve ayrıntı:
+  `pomi/docs/ANNOUNCEMENTS.md` (önce migration push + `DEEPL_API_KEY` secret'ı).
   **Kanal:** her duyuru iOS + Android, yalnız iOS ya da yalnız Android'e
   gidebilir. Mobilde değişiklik yok: sunucu (RLS) isteğin `X-Client-Info`
   başlığındaki platformu okuyup süzer. Tek kanala gitmiş duyurunun kartında

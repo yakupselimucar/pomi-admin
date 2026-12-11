@@ -104,8 +104,40 @@
   ];
   // "…'a/'e da gönder" düğmesi için yönelme hâli.
   const PLATFORM_DATIVE = { ios: "iOS'a", android: "Android'e" };
+  // Türkçe (yazar dili) sınırı; sunucu ikizi `announcements_title_tr_check` / `body_tr_check`.
   const ANNOUNCEMENT_TITLE_MAX = 80;
   const ANNOUNCEMENT_BODY_MAX = 600;
+  // Çeviriler Türkçeden uzun çıkabilir; sunucu ikizi `admin_save_announcement`.
+  const TRANSLATED_TITLE_MAX = 120;
+  const TRANSLATED_BODY_MAX = 1000;
+  // Duyuru görseli. Sunucu ikizi: `announcement-images` bucket'ı (512 KB, webp/jpeg) ve
+  // `announcements_image_check` (kenar ≤ 4096 px). Kaynak dosya ne olursa olsun yüklenen
+  // dosya en uzun kenarı 1200 px, ≤ 500 KB'dir.
+  const ANNOUNCEMENT_IMAGE_BUCKET = 'announcement-images';
+  const ANNOUNCEMENT_IMAGE_MAX_EDGE = 1200;
+  const ANNOUNCEMENT_IMAGE_MAX_BYTES = 500 * 1024;
+  const ANNOUNCEMENT_IMAGE_SOURCE_MAX_BYTES = 20 * 1024 * 1024;
+  const ANNOUNCEMENT_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+  // DeepL ile otomatik çevrilen diller = uygulamanın dilleri (TR kaynak). Sunucu ikizi:
+  // `supabase/functions/translate-announcement/deepl.ts` → TARGETS. Anahtarlar
+  // `translations` anahtarlarıdır (uygulama `languageCode`'unu okur).
+  const AUTO_TRANSLATE_LANGUAGES = ['en', 'pt', 'de', 'it', 'es', 'fr', 'id', 'ar', 'sq'];
+  // Edge Function hata anahtarı → kullanıcı metni. Hepsinde çıkış yolu: çeviriyi kapatıp yayınla.
+  const TRANSLATE_ERRORS = {
+    admin_required: 'Çeviri için admin ve 2FA\'lı oturum gerekli. Sayfayı yenileyip tekrar gir.',
+    translator_unavailable: 'Çeviri servisi kurulu değil (DEEPL_API_KEY tanımlı değil). '
+      + 'Çeviriyi kapatıp yayınlayabilirsin.',
+    quota_exceeded: 'DeepL aylık karakter hakkı doldu. Çeviriyi kapatıp yayınlayabilirsin.',
+    translation_failed: 'Çeviri şu an yapılamadı. Biraz sonra tekrar dene ya da çeviriyi kapatıp yayınla.',
+    invalid_input: 'Çevrilecek Türkçe başlık ve metin geçersiz.',
+  };
+  const TRANSLATE_FAILURES = {
+    quota_exceeded: 'kota doldu',
+    rate_limited: 'istek sınırı',
+    too_long: 'çeviri çok uzun',
+    timeout: 'zaman aşımı',
+    provider_error: 'servis hatası',
+  };
   // Duyuru dilleri. `tr` her zaman zorunludur; diğerleri düzenleme diyaloğunda seçerek eklenir.
   const ANNOUNCEMENT_LANGUAGES = [
     ['tr', 'Türkçe'], ['en', 'İngilizce'], ['de', 'Almanca'], ['fr', 'Fransızca'],
@@ -115,7 +147,7 @@
     ['pl', 'Lehçe'], ['sv', 'İsveççe'], ['el', 'Yunanca'], ['az', 'Azerbaycan Türkçesi'],
     ['uk', 'Ukraynaca'], ['ro', 'Rumence'], ['cs', 'Çekçe'], ['hu', 'Macarca'],
     ['th', 'Tayca'], ['vi', 'Vietnamca'], ['id', 'Endonezce'], ['ms', 'Malayca'],
-    ['he', 'İbranice'], ['bg', 'Bulgarca'],
+    ['he', 'İbranice'], ['bg', 'Bulgarca'], ['sq', 'Arnavutça'],
   ];
   const BAN_DURATIONS = [
     ['24', '24 saat'],
@@ -156,7 +188,13 @@
     ['invalid_kind', 'Duyuru türü seç.'],
     ['tr_required', 'Türkçe başlık ve metin zorunlu.'],
     ['translation_incomplete', 'Eklediğin her dil için başlık ve metnin ikisini de doldur, ya da o dili kaldır.'],
-    ['translation_too_long', 'Başlık en fazla 80, metin en fazla 600 karakter olabilir.'],
+    ['translation_too_long', 'Türkçe başlık en fazla 80, metin en fazla 600 karakter olabilir; '
+      + 'çeviriler en fazla 120 ve 1000.'],
+    ['invalid_image', 'Görsel geçersiz. JPEG, PNG ya da WebP seç.'],
+    ['bucket not found', 'Görsel deposu kurulu değil. Önce migration\'ı push et (docs/ANNOUNCEMENTS.md).'],
+    ['row-level security', 'Yetki yok: admin ve 2FA\'lı oturum gerekli.'],
+    ['mime type', 'Görsel türü desteklenmiyor (JPEG, PNG ya da WebP).'],
+    ['maximum allowed size', 'Görsel çok büyük.'],
     ['invalid_platforms', 'Kanal seç: iOS, Android ya da ikisi.'],
     ['announcement_not_found', 'Duyuru bulunamadı (silinmiş olabilir).'],
     ['room_create_banned', 'Bu kullanıcının oda kurma yetkisi askıya alınmış.'],
@@ -2480,18 +2518,32 @@
             : h('span', { class: 'chip chip-ok', text: 'Yayında' }),
           others.length
             ? h('span', { class: 'chip chip-small', text: `+${others.length} dil` })
-            : h('span', { class: 'chip chip-small', text: 'Yalnız TR' })),
+            : h('span', { class: 'chip chip-small', text: 'Yalnız TR' }),
+          row.image_path ? h('span', { class: 'chip chip-small', text: 'Görselli' }) : null),
         h('div', { class: 'announcement-author', title: 'Duyuruyu oluşturan yönetici' },
           h('span', { class: 'author-icon', 'aria-hidden': 'true', text: '✍️' }),
           h('span', { class: 'author-label', text: 'Yazan:' }),
           h('strong', { class: 'author-name', text: row.author_name ?? '—' }))),
+      // Boyutlar verildiği için görsel inmeden yer ayrılır (liste zıplamaz). Başlık hemen
+      // altında olduğundan görsel süs sayılır: alt boş.
+      row.image_path
+        ? h('img', {
+          class: 'announcement-image',
+          src: announcementImageUrl(row.image_path),
+          alt: '',
+          width: row.image_width,
+          height: row.image_height,
+          loading: 'lazy',
+          decoding: 'async',
+        })
+        : null,
       h('strong', { class: 'name announcement-title', text: tr.title ?? '' }),
       h('p', { class: 'announcement-body', text: tr.body ?? '' }),
       others.length
         ? h('details', null,
           h('summary', { text: 'Diğer diller' }),
           others.map(([lang, value]) => h('div', { class: 'stack' },
-            h('strong', { text: `${langLabel(lang)}: ${value.title}` }),
+            h('strong', { text: `${langLabel(lang)}${value.machine ? ' (DeepL)' : ''}: ${value.title}` }),
             h('p', { class: 'announcement-body', text: value.body ?? '' }))))
         : null,
       h('dl', { class: 'meta' },
@@ -2507,6 +2559,140 @@
           : null,
         button('Düzenle', () => announcementDialog(row)),
         button('Sil', () => deleteAnnouncementDialog(row), 'danger')));
+  }
+
+  // ─── Duyuru görseli ───────────────────────────────────────────────────────
+
+  /** Görselin herkese açık adresi (bucket herkese açık; duyurular zaten herkese açık içerik). */
+  function announcementImageUrl(path) {
+    return `${SUPABASE_URL}/storage/v1/object/public/${ANNOUNCEMENT_IMAGE_BUCKET}/${encodeURIComponent(path)}`;
+  }
+
+  function canvasToBlob(canvas, type, quality) {
+    return new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+  }
+
+  /**
+   * Seçilen dosyayı yüklemeye hazırlar: en uzun kenarı 1200 px'e indirir ve WebP olarak
+   * yeniden kodlar. Yeniden kodlama EXIF'i (konum dahil) atar, yönü piksellere işler;
+   * telefon fotoğrafı 4 MB yerine ≈ 100-250 KB olur. Tarayıcı WebP kodlayamıyorsa (eski
+   * Safari) JPEG'e düşer. Çıktı `announcement-images` bucket sınırının (512 KB) altındadır.
+   */
+  async function prepareAnnouncementImage(file) {
+    if (!ANNOUNCEMENT_IMAGE_TYPES.includes(file.type)) {
+      throw new UserError('Yalnız JPEG, PNG ya da WebP yüklenebilir (hareketli GIF desteklenmez).');
+    }
+    if (file.size > ANNOUNCEMENT_IMAGE_SOURCE_MAX_BYTES) {
+      throw new UserError('Dosya çok büyük (en fazla 20 MB).');
+    }
+    let bitmap;
+    try {
+      bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    } catch {
+      throw new UserError('Görsel okunamadı. Dosya bozuk olabilir; başka bir görsel dene.');
+    }
+    try {
+      const fit = Math.min(1, ANNOUNCEMENT_IMAGE_MAX_EDGE / Math.max(bitmap.width, bitmap.height));
+      // Önce tam boyut, gerekirse küçülterek: sade bir görsel ilk denemede sığar.
+      for (const shrink of [1, 0.75, 0.5]) {
+        const width = Math.max(1, Math.round(bitmap.width * fit * shrink));
+        const height = Math.max(1, Math.round(bitmap.height * fit * shrink));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        canvas.getContext('2d').drawImage(bitmap, 0, 0, width, height);
+        for (const quality of [0.85, 0.72, 0.58]) {
+          let blob = await canvasToBlob(canvas, 'image/webp', quality);
+          if (blob?.type !== 'image/webp') {
+            // JPEG şeffaflık taşımaz: şeffaf PNG siyaha dönmesin diye beyaz zemine basılır.
+            const flat = document.createElement('canvas');
+            flat.width = width;
+            flat.height = height;
+            const ctx = flat.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, width, height);
+            ctx.drawImage(canvas, 0, 0);
+            blob = await canvasToBlob(flat, 'image/jpeg', quality);
+          }
+          if (blob && blob.size <= ANNOUNCEMENT_IMAGE_MAX_BYTES) {
+            return { blob, width, height, type: blob.type, ext: blob.type === 'image/webp' ? 'webp' : 'jpg' };
+          }
+        }
+      }
+    } finally {
+      bitmap.close?.();
+    }
+    throw new UserError('Görsel 500 KB altına indirilemedi. Daha sade bir görsel dene.');
+  }
+
+  /**
+   * Hazırlanan görseli yükler ve nesne adını döner. Ad rastgele UUID'dir ve bir daha
+   * yazılmaz (`upsert: false`): dosya değişmez, bu yüzden CDN'de yıllık önbellek güvenli.
+   */
+  async function uploadAnnouncementImage(prepared) {
+    const path = `${crypto.randomUUID()}.${prepared.ext}`;
+    const { error } = await sb.storage.from(ANNOUNCEMENT_IMAGE_BUCKET).upload(path, prepared.blob, {
+      contentType: prepared.type,
+      cacheControl: '31536000',
+      upsert: false,
+    });
+    if (error) throw error;
+    return path;
+  }
+
+  /**
+   * Hiçbir duyurunun kullanmadığı görselleri siler. Önce sunucuya sorulur: "…'a da gönder"
+   * kopyası aynı dosyayı paylaşır, birini silmek diğerinin görselini koparmamalı.
+   * En iyi çabayla çalışır — başarısız olursa kalan dosya zararsızdır (küçük, herkese açık
+   * içerik), kullanıcıya hata gösterilmez.
+   */
+  async function removeUnusedAnnouncementImages(paths) {
+    const candidates = [...new Set(paths.filter(Boolean))];
+    if (!candidates.length) return;
+    try {
+      const unused = await rpc('admin_unreferenced_announcement_images', { p_paths: candidates });
+      if (unused.length) await sb.storage.from(ANNOUNCEMENT_IMAGE_BUCKET).remove(unused);
+    } catch (err) {
+      console.warn('announcement image cleanup skipped', err);
+    }
+  }
+
+  // ─── Duyuru çevirisi (DeepL) ──────────────────────────────────────────────
+
+  /**
+   * Türkçe başlık + metni Edge Function üzerinden DeepL'e çevirtir. Anahtar tarayıcıya
+   * inmez; fonksiyon çağıranın admin + 2FA olduğunu kendisi doğrular.
+   * Dönüş: `{ translations: { pt: {title, body}, … }, failed: { sq: 'timeout', … } }`.
+   * Kısmi başarı hata değildir; hiçbiri çevrilemezse `UserError` atar.
+   */
+  async function translateAnnouncement({ title, body, targets }) {
+    const { data, error } = await sb.functions.invoke('translate-announcement', {
+      body: { title, body, targets },
+    });
+    if (error) {
+      // 4xx/5xx: gövdede `{ error: 'kod' }` var. Ağ/CORS hatasında `context` yanıt değildir.
+      let code = '';
+      if (error.context instanceof Response) {
+        code = (await error.context.json().catch(() => ({})))?.error ?? '';
+      }
+      throw new UserError(TRANSLATE_ERRORS[code]
+        ?? 'Çeviri servisine ulaşılamadı. Bağlantını kontrol et ya da çeviriyi kapatıp yayınla.');
+    }
+    return { translations: data?.translations ?? {}, failed: data?.failed ?? {} };
+  }
+
+  /** "Almanca, Fransızca çevrildi. … Çevrilemeyen: Arnavutça (zaman aşımı)." */
+  function translationSummary(translated, failed) {
+    const parts = [translated.length
+      ? `${translated.map(langLabel).join(', ')} çevrildi. Aşağıdan kontrol edip düzenleyebilirsin.`
+      : 'Çevrilecek eksik dil yok.'];
+    const failures = Object.entries(failed);
+    if (failures.length) {
+      parts.push(`Çevrilemeyen: ${failures
+        .map(([lang, why]) => `${langLabel(lang)} (${TRANSLATE_FAILURES[why] ?? why})`)
+        .join(', ')}. Bu kullanıcılar İngilizce görür.`);
+    }
+    return parts.join(' ');
   }
 
   function langLabel(code) {
@@ -2526,23 +2712,130 @@
     return { wrap, input };
   }
 
-  /** Bir dil için başlık+metin alanlarını oluşturur; TR hariç kaldırma düğmesi taşır. */
-  function languageBlock(lang, { title = '', body = '' } = {}, onRemove) {
+  /**
+   * Bir dil için başlık+metin alanlarını oluşturur; TR hariç kaldırma düğmesi taşır.
+   *
+   * `machine`: metin DeepL çevirisi ve elle düzeltilmedi. `source`: çevirinin dayandığı
+   * Türkçe `{title, body}`. İkisi birlikte "bayat mı" kararını verir: Türkçe değişince yalnız
+   * makine çevirileri yenilenir, elle düzeltilenlere dokunulmaz. Alanlara elle yazılınca
+   * `machine` düşer.
+   */
+  function languageBlock(lang, { title = '', body = '', machine = false, source = null } = {}, onRemove) {
+    const isTr = lang === 'tr';
     const titleField = textInput(`ann-title-${lang}`, `Başlık (${langLabel(lang)})`, {
-      maxLength: ANNOUNCEMENT_TITLE_MAX, required: lang === 'tr', value: title,
+      maxLength: isTr ? ANNOUNCEMENT_TITLE_MAX : TRANSLATED_TITLE_MAX, required: isTr, value: title,
     });
     const bodyField = textArea(`ann-body-${lang}`, `Metin (${langLabel(lang)})`, {
-      required: lang === 'tr', maxLength: ANNOUNCEMENT_BODY_MAX,
+      required: isTr, maxLength: isTr ? ANNOUNCEMENT_BODY_MAX : TRANSLATED_BODY_MAX,
     });
     bodyField.input.value = body;
-    const wrap = h('div', { class: 'stack lang-block' },
-      lang === 'tr'
+
+    const badge = h('span', { class: 'chip chip-small chip-soft', text: 'DeepL çevirisi' });
+    const block = { lang, titleField, bodyField, machine, source };
+    const syncBadge = () => { badge.hidden = !block.machine; };
+    syncBadge();
+    block.isBlank = () => !titleField.input.value.trim() && !bodyField.input.value.trim();
+    /** Programatik yazma `input` olayı üretmez; makine işareti burada bilinçli konur. */
+    block.setMachineText = (pair, from) => {
+      titleField.input.value = pair.title;
+      bodyField.input.value = pair.body;
+      block.machine = true;
+      block.source = from;
+      syncBadge();
+    };
+    const markManual = () => { block.machine = false; syncBadge(); };
+    titleField.input.addEventListener('input', markManual);
+    bodyField.input.addEventListener('input', markManual);
+
+    block.wrap = h('div', { class: 'stack lang-block' },
+      isTr
         ? null
         : h('div', { class: 'actions' },
           h('span', { class: 'muted small', text: langLabel(lang) }),
+          badge,
           button('Bu dili kaldır', () => onRemove(), 'ghost')),
       titleField.wrap, bodyField.wrap);
-    return { lang, wrap, titleField, bodyField };
+    return block;
+  }
+
+  /**
+   * Diyalogdaki görsel alanı. `image` paylaşılan durumdur (diyalog kaydederken okur):
+   * `existing` kayıtlı görsel, `pending` seçilmiş ama henüz yüklenmemiş (yükleme yayınlarken
+   * olur — vazgeçilen diyalog yetim dosya bırakmasın), `removed` kayıtlı görselin kaldırılması.
+   */
+  function imageField(image) {
+    const input = h('input', {
+      id: 'ann-image', type: 'file', accept: ANNOUNCEMENT_IMAGE_TYPES.join(','),
+      'aria-describedby': 'ann-image-help ann-image-info',
+    });
+    const preview = h('img', { class: 'image-preview', alt: 'Seçilen görselin önizlemesi', hidden: true });
+    const info = h('p', { id: 'ann-image-info', class: 'help', role: 'status' });
+    const error = h('p', { class: 'form-error', role: 'alert', hidden: true });
+
+    function discardPending() {
+      if (!image.pending) return;
+      URL.revokeObjectURL(image.pending.previewUrl);
+      image.pending = null;
+    }
+
+    const removeButton = button('Görseli kaldır', () => {
+      discardPending();
+      image.removed = true;
+      input.value = '';
+      info.textContent = '';
+      showError(error, null);
+      render();
+    });
+
+    function render() {
+      let src = null;
+      if (image.pending) src = image.pending.previewUrl;
+      else if (image.existing && !image.removed) src = announcementImageUrl(image.existing.path);
+      preview.hidden = !src;
+      if (src) preview.src = src;
+      else preview.removeAttribute('src');
+      removeButton.hidden = !src;
+    }
+
+    input.addEventListener('change', async () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      showError(error, null);
+      info.textContent = 'Görsel hazırlanıyor…';
+      input.disabled = true;
+      try {
+        const prepared = await prepareAnnouncementImage(file);
+        discardPending();
+        image.pending = { ...prepared, previewUrl: URL.createObjectURL(prepared.blob) };
+        image.removed = false;
+        info.textContent = `${prepared.width}×${prepared.height} px · ${Math.round(prepared.blob.size / 1024)} KB · `
+          + `${prepared.ext.toUpperCase()}. Yayınlayınca yüklenir.`;
+      } catch (err) {
+        input.value = '';
+        info.textContent = '';
+        showError(error, errorText(err));
+      } finally {
+        input.disabled = false;
+        render();
+      }
+    });
+
+    render();
+    return {
+      el: h('div', { class: 'field image-field' },
+        h('label', { for: 'ann-image', text: 'Görsel (isteğe bağlı)' }),
+        preview,
+        h('div', { class: 'actions' }, input, removeButton),
+        h('p', {
+          id: 'ann-image-help',
+          class: 'help',
+          text: 'JPEG, PNG ya da WebP. En uzun kenar 1200 px\'e küçültülür ve WebP olarak yüklenir '
+            + '(konum bilgisi silinir). Önerilen oran 16:9; uygulamada 1:1 ile 2,4:1 arasında '
+            + 'gösterilir, fazlası kırpılır. Tüm dillerde aynı görsel çıkar.',
+        }),
+        info, error),
+      dispose: discardPending,
+    };
   }
 
   /**
@@ -2565,9 +2858,22 @@
         : 'Duyuru yalnız seçilen platformdaki kullanıcılara görünür.',
     });
 
+    const image = {
+      existing: row?.image_path
+        ? { path: row.image_path, width: row.image_width, height: row.image_height }
+        : null,
+      pending: null,
+      removed: false,
+    };
+    const imageUi = imageField(image);
+    // Seçilmiş ama yayınlanmamış görselin önizleme adresi diyalog kapanınca bırakılır.
+    dialog.addEventListener('close', imageUi.dispose, { once: true });
+
     const initialTranslations = row?.translations ?? { tr: { title: '', body: '' } };
+    const initialTr = initialTranslations.tr ?? {};
     const blocks = new Map();
-    const langsWrap = h('div', { class: 'stack' });
+    const trWrap = h('div', { class: 'stack' });
+    const otherWrap = h('div', { class: 'stack' });
 
     const addLangSelect = h('select', { id: 'ann-add-lang' });
     const addLangField = h('div', { class: 'field' },
@@ -2595,14 +2901,84 @@
         refreshLangOptions();
       });
       blocks.set(lang, block);
-      langsWrap.append(block.wrap);
+      (lang === 'tr' ? trWrap : otherWrap).append(block.wrap);
+      return block;
     }
 
-    addBlock('tr', initialTranslations.tr ?? {});
+    addBlock('tr', initialTr);
     Object.entries(initialTranslations)
       .filter(([lang]) => lang !== 'tr')
-      .forEach(([lang, value]) => addBlock(lang, value));
+      .forEach(([lang, value]) => addBlock(lang, {
+        ...value,
+        // Kayıtlı makine çevirisi, kayıtlı Türkçeye dayanır: Türkçe değişmedikçe bayat sayılmaz.
+        source: value.machine ? { title: initialTr.title ?? '', body: initialTr.body ?? '' } : null,
+      }));
     refreshLangOptions();
+
+    // ── Otomatik çeviri ─────────────────────────────────────────────────────
+
+    const autoBox = h('input', { type: 'checkbox', id: 'ann-auto-translate' });
+    autoBox.checked = true;
+    const autoInfo = h('p', { class: 'help', role: 'status' });
+    const autoError = h('p', { class: 'form-error', role: 'alert', hidden: true });
+    const previewButton = button('Çevirileri önizle', () => previewTranslations());
+    const translateField = h('div', { class: 'field' },
+      h('label', { class: 'check', for: 'ann-auto-translate' },
+        autoBox, h('span', { text: 'Eksik dilleri DeepL ile otomatik çevir' })),
+      h('p', {
+        class: 'help',
+        text: `Türkçe metinden ${AUTO_TRANSLATE_LANGUAGES.map(langLabel).join(', ')} dillerine çevrilir; `
+          + 'her kullanıcı kendi dilinde görür. Elle yazdığın ya da düzelttiğin çevirilere dokunulmaz. '
+          + 'Yayınlarken eksikler kendiliğinden çevrilir; önce görmek istersen önizle.',
+      }),
+      h('div', { class: 'actions' }, previewButton),
+      autoInfo, autoError);
+
+    const currentTr = () => {
+      const block = blocks.get('tr');
+      return { title: block.titleField.input.value.trim(), body: block.bodyField.input.value.trim() };
+    };
+
+    /** Çevrilecek diller: eksik/boş olanlar + Türkçesi değişmiş makine çevirileri. */
+    function translationTargets(tr) {
+      return AUTO_TRANSLATE_LANGUAGES.filter((lang) => {
+        const block = blocks.get(lang);
+        if (!block || block.isBlank()) return true;
+        if (!block.machine) return false;
+        return block.source?.title !== tr.title || block.source?.body !== tr.body;
+      });
+    }
+
+    /** Eksikleri çevirir ve alanlara yazar. Hata atarsa hiçbir alan değişmez. */
+    async function translateMissing() {
+      const tr = currentTr();
+      if (!tr.title || !tr.body) throw new UserError('Önce Türkçe başlık ve metni yaz.');
+      const targets = translationTargets(tr);
+      if (!targets.length) return { translated: [], failed: {} };
+      const { translations, failed } = await translateAnnouncement({ ...tr, targets });
+      const translated = [];
+      for (const [lang, pair] of Object.entries(translations)) {
+        if (!AUTO_TRANSLATE_LANGUAGES.includes(lang)) continue;
+        (blocks.get(lang) ?? addBlock(lang, {})).setMachineText(pair, tr);
+        translated.push(lang);
+      }
+      refreshLangOptions();
+      return { translated, failed };
+    }
+
+    async function previewTranslations() {
+      showError(autoError, null);
+      autoInfo.textContent = '';
+      setBusy(previewButton, true, 'Çevriliyor…');
+      try {
+        const { translated, failed } = await translateMissing();
+        autoInfo.textContent = translationSummary(translated, failed);
+      } catch (err) {
+        showError(autoError, errorText(err));
+      } finally {
+        setBusy(previewButton, false);
+      }
+    }
 
     let title = 'Yeni duyuru';
     let intro = 'Yayın saati kaydettiğin an otomatik atanır.';
@@ -2618,28 +2994,79 @@
     openDialog({
       title,
       intro,
-      fields: [kind.el, h('div', { class: 'stack' }, channel.el, channelHelp), langsWrap, addLangField],
+      fields: [
+        kind.el,
+        h('div', { class: 'stack' }, channel.el, channelHelp),
+        trWrap,
+        imageUi.el,
+        translateField,
+        otherWrap,
+        addLangField,
+      ],
       confirmText: editing ? 'Kaydet' : 'Yayınla',
       onConfirm: async () => {
+        const tr = currentTr();
+        if (!tr.title || !tr.body) throw new UserError('Türkçe başlık ve metin zorunlu.');
+
+        // 1) Çeviri önce: başarısızlıkta hiçbir şey yüklenmez/yayınlanmaz, diyalog açık kalır
+        //    ve çeviriyi kapatıp yayınlama yolu hata metninde söylenir.
+        let failed = {};
+        if (autoBox.checked) ({ failed } = await translateMissing());
+
         const translations = {};
-        for (const { lang, titleField, bodyField } of blocks.values()) {
-          const title = titleField.input.value.trim();
-          const body = bodyField.input.value.trim();
-          if (!title && !body) continue;
-          if (!title || !body) {
+        for (const { lang, titleField, bodyField, machine } of blocks.values()) {
+          const langTitle = titleField.input.value.trim();
+          const langBody = bodyField.input.value.trim();
+          if (!langTitle && !langBody) continue;
+          if (!langTitle || !langBody) {
             throw new UserError(`${langLabel(lang)} için başlık ve metnin ikisini de doldur, ya da o dili kaldır.`);
           }
-          translations[lang] = { title, body };
+          translations[lang] = lang !== 'tr' && machine
+            ? { title: langTitle, body: langBody, machine: true }
+            : { title: langTitle, body: langBody };
         }
         if (!translations.tr) throw new UserError('Türkçe başlık ve metin zorunlu.');
-        await rpc('admin_save_announcement', {
-          p_id: editing ? row.id : null,
-          p_kind: kind.value(),
-          p_translations: translations,
-          p_platforms: ANNOUNCEMENT_CHANNELS.find(([id]) => id === channel.value())?.[2]
-            ?? ANNOUNCEMENT_CHANNELS[0][2],
-        });
-        toast(editing ? 'Duyuru kaydedildi' : 'Duyuru yayınlandı');
+
+        // 2) Görsel: yalnız yeni seçildiyse yüklenir.
+        let uploaded = null;
+        if (image.pending) {
+          uploaded = {
+            path: await uploadAnnouncementImage(image.pending),
+            width: image.pending.width,
+            height: image.pending.height,
+          };
+        }
+
+        // `p_image`: null = dokunma, {remove} = kaldır, {path…} = ayarla. Yeni duyuruda ve
+        // kopyada "dokunma" görselsiz demektir; kayıtlı görsel açıkça taşınır.
+        let imageArg = null;
+        if (uploaded) imageArg = uploaded;
+        else if (image.removed) imageArg = editing ? { remove: true } : null;
+        else if (!editing && image.existing) imageArg = image.existing;
+
+        try {
+          await rpc('admin_save_announcement', {
+            p_id: editing ? row.id : null,
+            p_kind: kind.value(),
+            p_translations: translations,
+            p_platforms: ANNOUNCEMENT_CHANNELS.find(([id]) => id === channel.value())?.[2]
+              ?? ANNOUNCEMENT_CHANNELS[0][2],
+            p_image: imageArg,
+          });
+        } catch (err) {
+          // Kayıt düştü: yüklenen dosya kimseye bağlanmadı, temizle.
+          if (uploaded) await removeUnusedAnnouncementImages([uploaded.path]);
+          throw err;
+        }
+        // Düzenlemede eski görsel değiştiyse/kaldırıldıysa ve başka duyuru kullanmıyorsa sil.
+        if (editing && image.existing && (uploaded || image.removed)) {
+          await removeUnusedAnnouncementImages([image.existing.path]);
+        }
+
+        const skipped = Object.keys(failed);
+        toast(`${editing ? 'Duyuru kaydedildi' : 'Duyuru yayınlandı'}${skipped.length
+          ? ` · çevrilemeyen: ${skipped.map(langLabel).join(', ')} (İngilizce gösterilir)`
+          : ''}`);
         afterMutation();
       },
     });
@@ -2655,6 +3082,8 @@
       tone: 'danger',
       onConfirm: async () => {
         await rpc('admin_delete_announcement', { p_id: row.id });
+        // Görsel başka bir duyuruyla (kopya) paylaşılıyorsa silinmez.
+        await removeUnusedAnnouncementImages([row.image_path]);
         toast('Duyuru silindi');
         afterMutation();
       },
