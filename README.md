@@ -25,6 +25,10 @@ ana repoda: `pomi/docs/MODERATION.md`.
   (önce migration push, sonra panel; push edilmeden sekme hata gösterir).
 - **İşlemler:** ihlal yok · mesajı kaldır · gönderen yasakla (24 saat / 7 gün /
   30 gün / kalıcı, gerekçe zorunlu ve kullanıcıya gösterilir) · yasağı kaldır.
+- **Paylaşım ödülü:** "Pomi'yi paylaş, 1 ay PRO" başvuruları. 1 haftalık
+  kampanyayı başlatma/kapatma, video linkini açıp onaylama ya da gerekçeyle
+  reddetme, onaylıdan hediye PRO'yu geri alma. Kurulum:
+  `pomi/docs/SHARE_REWARD.md` (önce migration push, sonra panel).
 - **Duyurular:** uygulamadaki sayaç ekranının yan rayından (zil) açılan
   yenilikler sayfası. Tür (yeni özellik / güncelleme / etkinlik), TR başlık +
   metin zorunlu; diğer diller **DeepL ile otomatik çevrilir** (yayınlarken ya

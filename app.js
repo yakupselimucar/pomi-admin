@@ -71,6 +71,11 @@
     actioned: 'İşlem yapıldı',
   };
   const ACTIONS = {
+    share_approve: 'Paylaşım ödülü onaylandı',
+    share_reject: 'Paylaşım ödülü reddedildi',
+    share_revoke: 'Hediye PRO geri alındı',
+    share_campaign_start: 'Paylaşım kampanyası başlatıldı',
+    share_campaign_end: 'Paylaşım kampanyası bitirildi',
     user_reports_dismiss: 'Kişi şikayeti kapatıldı: ihlal yok',
     user_reports_reset_name: 'Kişi şikayeti: ad sıfırlandı',
     user_reports_actioned: 'Kişi şikayeti kapatıldı: işlem yapıldı',
@@ -171,6 +176,9 @@
 
   // Sunucu hata anahtarı / Supabase Auth mesajı → kullanıcı metni.
   const ERRORS = [
+    ['share_invalid_days', 'Geçersiz gün sayısı.'],
+    ['share_not_pending', 'Bu başvuru zaten sonuçlandırılmış. Listeyi yenile.'],
+    ['share_not_approved', 'Bu başvuru onaylı değil.'],
     ['invalid login credentials', 'E-posta ya da şifre hatalı.'],
     ['email not confirmed', 'E-posta adresi doğrulanmamış.'],
     ['invalid totp code', 'Kod hatalı ya da süresi geçti. Uygulamadaki güncel kodu gir.'],
@@ -680,6 +688,7 @@
     ['reports', 'Şikayetler'],
     ['people', 'Kişi şikayetleri'],
     ['announcements', 'Duyurular'],
+    ['share', 'Paylaşım ödülü'],
     ['rooms', 'Odalar'],
     ['bans', 'Yasaklılar'],
     ['focus', 'Odak denetimi'],
@@ -692,6 +701,7 @@
     reports: () => loadReports(),
     people: () => loadPeople(),
     announcements: () => loadAnnouncements(),
+    share: () => loadShare(),
     rooms: () => loadRooms(),
     bans: () => loadBans(),
     focus: () => loadFocus(),
@@ -708,6 +718,7 @@
         label,
         id === 'reports' ? h('span', { class: 'count', id: 'open-count', hidden: true }) : null,
         id === 'people' ? h('span', { class: 'count', id: 'people-count', hidden: true }) : null,
+        id === 'share' ? h('span', { class: 'count', id: 'share-count', hidden: true }) : null,
         id === 'focus' ? h('span', { class: 'count', id: 'focus-count', hidden: true }) : null)));
     setPage(nav, h('div', { id: 'view', class: 'view' }));
     shellMounted = true;
@@ -716,6 +727,7 @@
     if (!(state.tab === 'reports' && state.reportStatus === 'open')) refreshOpenCount();
     if (!(state.tab === 'people' && state.peopleStatus === 'open')) refreshPeopleCount();
     if (state.tab !== 'focus') refreshFocusCount();
+    if (state.tab !== 'share') refreshShareCount();
   }
 
   window.addEventListener('hashchange', () => {
@@ -2397,6 +2409,10 @@
       const closeNote = details.close_rooms ? ' · Odalar kapatıldı' : '';
       return `${scopesDesc}${durationLabel(details.hours ?? null)} · ${details.reason ?? ''}${resetNote}${closeNote}`;
     }
+    if (row.action.startsWith('share_')) {
+      return [details.video_url, details.reason, details.days ? `${details.days} gün` : null]
+        .filter(Boolean).join(' · ');
+    }
     if (row.action === 'garden_mark_remove') {
       return details.reason ? `Gerekçe: ${details.reason}` : '';
     }
@@ -2441,6 +2457,200 @@
           details ? h('p', { class: 'muted small', text: details }) : null),
         h('span', { class: 'muted small', text: row.admin_name }));
     }));
+  }
+
+  // ─── Paylaşım ödülü ───────────────────────────────────────────────────────
+
+  const SHARE_STATUS = {
+    pending: ['Bekliyor', 'chip chip-warn'],
+    approved: ['Onaylandı', 'chip chip-ok'],
+    rejected: ['Reddedildi', 'chip chip-done'],
+    revoked: ['Geri alındı', 'chip chip-danger'],
+  };
+  const PLATFORMS = { tiktok: 'TikTok', instagram: 'Instagram', youtube: 'YouTube' };
+  // Hazır gerekçeler kullanıcıya uygulamada aynen gösterilir.
+  const SHARE_REASONS = [
+    'Açıklamada “Pomi” adı yok.',
+    'Açıklamada kodun görünmüyor.',
+    'Açıklamada #işbirliği etiketi yok.',
+    'Hesap herkese açık değil ya da video açılmıyor.',
+    'Takipçi sayısı 200’ün altında.',
+    'Hesap gerçek bir kullanıcı hesabı gibi görünmüyor.',
+    'Story ya da Pomi ile ilgisiz içerik kabul edilmiyor.',
+  ];
+
+  function setShareCount(count) {
+    const badge = document.getElementById('share-count');
+    if (!badge) return;
+    badge.textContent = String(count);
+    badge.setAttribute('aria-label', `${count} bekleyen başvuru`);
+    badge.hidden = count === 0;
+  }
+
+  async function refreshShareCount() {
+    try {
+      const rows = await rpc('admin_list_share_submissions', { p_status: 'pending', p_limit: 500 });
+      setShareCount(rows.length);
+    } catch {
+      // Sayaç kritik değil (göç push edilmeden fonksiyon yoktur).
+    }
+  }
+
+  async function loadShare() {
+    const token = ++viewToken;
+    const status = state.shareStatus ?? 'pending';
+    const filters = [['pending', 'Bekleyen'], ['approved', 'Onaylı'], ['all', 'Tümü']];
+    const segmented = h('div', { class: 'segmented', role: 'group', 'aria-label': 'Durum' },
+      filters.map(([id, label]) => h('button', {
+        type: 'button',
+        class: 'seg',
+        'aria-pressed': String(status === id),
+        text: label,
+        onclick: () => { state.shareStatus = id; loadShare(); },
+      })));
+    const campaignBox = h('div', { class: 'card' }, h('p', { class: 'muted', text: 'Yükleniyor…' }));
+    const list = h('div', { class: 'list', 'aria-busy': 'true' }, h('p', { class: 'muted', text: 'Yükleniyor…' }));
+    view().replaceChildren(
+      viewHeader('Paylaşım ödülü', segmented, button('Yenile', () => loadShare())),
+      campaignBox,
+      list);
+
+    let campaign;
+    let rows;
+    try {
+      [[campaign], rows] = await Promise.all([
+        rpc('admin_share_campaign'),
+        rpc('admin_list_share_submissions', { p_status: status, p_limit: 200 }),
+      ]);
+    } catch (err) {
+      if (token === viewToken) {
+        campaignBox.replaceChildren();
+        list.replaceChildren(errorState(err, () => loadShare()));
+      }
+      return;
+    }
+    if (token !== viewToken) return;
+    setShareCount(Number(campaign?.pending ?? 0));
+    state.shareRewardDays = campaign?.reward_days ?? 30;
+
+    const running = campaign && new Date(campaign.ends_at) > new Date();
+    campaignBox.replaceChildren(
+      h('p', {
+        text: running
+          ? `Kampanya açık · son başvuru ${formatDate(campaign.ends_at)}`
+          : campaign
+            ? `Kampanya kapalı (bitiş ${formatDate(campaign.ends_at)})`
+            : 'Henüz kampanya açılmadı.',
+      }),
+      h('p', {
+        class: 'muted small',
+        text: `Yalnız Android · ülke: hepsi · ödül ${state.shareRewardDays} gün · en az 200 takipçi. `
+          + 'Android sürümü Play’de yayınlanınca bitişi bugünden 1 hafta sonraya al. Duyurusunu '
+          + 'yalnız Android kanalına gönder.',
+      }),
+      h('div', { class: 'actions' },
+        running
+          ? [
+            button('Bitişi bugünden 1 hafta sonraya al', () => shareCampaignDialog(true, true), 'primary'),
+            button('Başvuruları kapat', () => shareCampaignDialog(false), 'warn'),
+          ]
+          : [
+            button('Kampanyayı başlat (30 gün PRO)', () => shareCampaignDialog(true), 'primary'),
+            button('Kampanyayı başlat (14 gün PRO)', () => shareCampaignDialog(true, false, 14)),
+          ]));
+
+    list.removeAttribute('aria-busy');
+    list.replaceChildren(...(rows.length
+      ? rows.map((row) => shareCard(row))
+      : [emptyState(status === 'pending' ? 'Bekleyen başvuru yok. 🎉' : 'Kayıt yok.')]));
+  }
+
+  function shareCard(row) {
+    const [label, tone] = SHARE_STATUS[row.status] ?? [row.status, 'chip'];
+    // Sunucu yalnız bilinen https adreslerini kabul ediyor; yine de şema denetlenir.
+    const link = String(row.video_url).startsWith('https://')
+      ? h('a', { href: row.video_url, target: '_blank', rel: 'noopener noreferrer', text: row.video_url })
+      : row.video_url;
+    const meta = h('dl', { class: 'meta' },
+      metaItem('Video', link),
+      metaItem('Hesap', `${PLATFORMS[row.platform] ?? row.platform} · @${row.handle} · beyan ${row.followers} takipçi`),
+      metaItem('Açıklamada olmalı', h('strong', { text: `Pomi · ${row.code} · #işbirliği` })),
+      metaItem('Kullanıcı', `${row.username ?? '—'} · ${row.email ?? '—'}`),
+      metaItem('Gönderim', `${formatDate(row.submitted_at)} · ${row.attempts}. deneme`),
+      row.granted_until ? metaItem('PRO bitişi', formatDate(row.granted_until)) : null,
+      row.reject_reason ? metaItem('Gerekçe', row.reject_reason) : null);
+
+    const actions = h('div', { class: 'actions' });
+    if (row.status === 'pending') {
+      actions.append(
+        button('Onayla, PRO aç', () => shareReviewDialog(row, 'approve'), 'primary'),
+        button('Reddet', () => shareReviewDialog(row, 'reject'), 'warn'));
+    } else if (row.status === 'approved') {
+      actions.append(button('PRO’yu geri al', () => shareReviewDialog(row, 'revoke'), 'danger'));
+    }
+    return h('article', { class: 'card case' },
+      h('div', { class: 'chips' }, h('span', { class: tone, text: label })), meta, actions);
+  }
+
+  function shareReviewDialog(row, action) {
+    const needsReason = action !== 'approve';
+    const reason = textArea('share-reason', 'Gerekçe (kullanıcıya gösterilir)', { required: needsReason, maxLength: 300 });
+    const presets = h('div', { class: 'presets' }, SHARE_REASONS.map((text) => h('button', {
+      type: 'button', class: 'chip chip-button', text, onclick: () => { reason.input.value = text; },
+    })));
+    const copy = {
+      approve: {
+        title: 'Başvuru onaylansın mı?',
+        intro: 'Kontrol et: hesap herkese açık ve gerçek, en az 200 takipçi, story değil, '
+          + `açıklamada Pomi, ${row.code} ve #işbirliği var. Onaylayınca ${state.shareRewardDays ?? 30} gün PRO açılır.`,
+        confirm: 'Onayla',
+        tone: 'primary',
+        done: 'PRO açıldı',
+      },
+      reject: { title: 'Başvuru reddedilsin mi?', intro: 'Kullanıcı düzeltip tekrar gönderebilir (toplam 3 hak).', confirm: 'Reddet', tone: 'warn', done: 'Reddedildi' },
+      revoke: { title: 'Hediye PRO geri alınsın mı?', intro: 'Video kaldırıldıysa ya da kural ihlali varsa. Gerçek aboneliği etkilenmez.', confirm: 'Geri al', tone: 'danger', done: 'PRO geri alındı' },
+    }[action];
+
+    openDialog({
+      title: copy.title,
+      intro: copy.intro,
+      fields: needsReason ? [presets, reason.wrap] : [],
+      confirmText: copy.confirm,
+      tone: copy.tone,
+      onConfirm: async () => {
+        const text = reason.input.value.trim();
+        if (needsReason && !text) throw new UserError('Gerekçe yaz.');
+        await rpc('admin_review_share_submission', {
+          p_id: row.id,
+          p_action: action,
+          p_reason: needsReason ? text : null,
+        });
+        toast(copy.done);
+        loadShare();
+      },
+    });
+  }
+
+  function shareCampaignDialog(start, running = false, rewardDays = state.shareRewardDays ?? 30) {
+    // Süren kampanyada ödül süresi korunur; yenisinde düğmedeki değer kullanılır.
+    const days = !running && rewardDays !== 14 ? 30 : rewardDays;
+    openDialog({
+      title: !start
+        ? 'Başvurular kapatılsın mı?'
+        : running ? 'Bitiş bugünden 1 hafta sonraya alınsın mı?' : `${days} gün PRO ödüllü kampanya başlasın mı?`,
+      intro: start
+        ? 'Uygun kullanıcılar Ayarlar’da kampanya kartını görür. Başvuru 7 gün sonra, gece yarısı kapanır.'
+        : 'Yeni başvuru alınmaz; bekleyenleri yine inceleyebilirsin.',
+      fields: [],
+      confirmText: !start ? 'Kapat' : running ? 'Uzat' : 'Başlat',
+      tone: start ? 'primary' : 'warn',
+      onConfirm: async () => {
+        await rpc(start ? 'admin_start_share_campaign' : 'admin_end_share_campaign',
+          start ? { p_days: 7, p_reward_days: days } : {});
+        toast(start ? 'Kampanya güncellendi' : 'Başvurular kapatıldı');
+        loadShare();
+      },
+    });
   }
 
   // ─── Duyurular ────────────────────────────────────────────────────────────
