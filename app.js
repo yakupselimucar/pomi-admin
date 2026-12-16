@@ -65,6 +65,7 @@
     region: 'Bölge Savaşları',
     season: 'Sezon',
   };
+  const SALON_RESOLUTIONS = { dismissed: 'İhlal yok', removed: 'Not kaldırıldı' };
   const USER_RESOLUTIONS = {
     dismissed: 'İhlal yok',
     name_reset: 'Ad sıfırlandı',
@@ -79,6 +80,8 @@
     user_reports_dismiss: 'Kişi şikayeti kapatıldı: ihlal yok',
     user_reports_reset_name: 'Kişi şikayeti: ad sıfırlandı',
     user_reports_actioned: 'Kişi şikayeti kapatıldı: işlem yapıldı',
+    salon_note_dismiss: 'Salon notu şikayeti kapatıldı: ihlal yok',
+    salon_note_remove: 'Salon notu kaldırıldı',
     reports_dismiss: 'Şikayet kapatıldı: ihlal yok',
     reports_remove: 'Mesaj kaldırıldı',
     ban: 'Yasaklandı',
@@ -240,6 +243,7 @@
     tab: 'reports',
     reportStatus: 'open',
     peopleStatus: 'open',
+    salonStatus: 'open',
     revealed: new Set(),
     reportsLoadedAt: 0,
     userQuery: '',
@@ -687,6 +691,7 @@
   const TABS = [
     ['reports', 'Şikayetler'],
     ['people', 'Kişi şikayetleri'],
+    ['salon', 'Salon notları'],
     ['announcements', 'Duyurular'],
     ['share', 'Paylaşım ödülü'],
     ['rooms', 'Odalar'],
@@ -700,6 +705,7 @@
   const VIEWS = {
     reports: () => loadReports(),
     people: () => loadPeople(),
+    salon: () => loadSalon(),
     announcements: () => loadAnnouncements(),
     share: () => loadShare(),
     rooms: () => loadRooms(),
@@ -718,6 +724,7 @@
         label,
         id === 'reports' ? h('span', { class: 'count', id: 'open-count', hidden: true }) : null,
         id === 'people' ? h('span', { class: 'count', id: 'people-count', hidden: true }) : null,
+        id === 'salon' ? h('span', { class: 'count', id: 'salon-count', hidden: true }) : null,
         id === 'share' ? h('span', { class: 'count', id: 'share-count', hidden: true }) : null,
         id === 'focus' ? h('span', { class: 'count', id: 'focus-count', hidden: true }) : null)));
     setPage(nav, h('div', { id: 'view', class: 'view' }));
@@ -726,6 +733,7 @@
     route();
     if (!(state.tab === 'reports' && state.reportStatus === 'open')) refreshOpenCount();
     if (!(state.tab === 'people' && state.peopleStatus === 'open')) refreshPeopleCount();
+    if (!(state.tab === 'salon' && state.salonStatus === 'open')) refreshSalonCount();
     if (state.tab !== 'focus') refreshFocusCount();
     if (state.tab !== 'share') refreshShareCount();
   }
@@ -749,10 +757,10 @@
 
   // Sekme başlığındaki sayı iki şikayet türünün toplamı: 24 saat kuralı
   // ikisine de işliyor, biri gözden kaçmasın.
-  const openCounts = { messages: 0, people: 0 };
+  const openCounts = { messages: 0, people: 0, salon: 0 };
 
   function updateTitle() {
-    const total = openCounts.messages + openCounts.people;
+    const total = openCounts.messages + openCounts.people + openCounts.salon;
     document.title = total ? `(${total}) ${BASE_TITLE}` : BASE_TITLE;
   }
 
@@ -776,6 +784,26 @@
       badge.hidden = count === 0;
     }
     updateTitle();
+  }
+
+  function setSalonCount(count) {
+    openCounts.salon = count;
+    const badge = document.getElementById('salon-count');
+    if (badge) {
+      badge.textContent = String(count);
+      badge.setAttribute('aria-label', `${count} açık salon notu şikayeti`);
+      badge.hidden = count === 0;
+    }
+    updateTitle();
+  }
+
+  async function refreshSalonCount() {
+    try {
+      const rows = await rpc('admin_list_salon_note_reports', { p_status: 'open', p_limit: 500 });
+      setSalonCount(rows.length);
+    } catch {
+      // Sayaç kritik değil; sekme kendi hatasını gösterir.
+    }
   }
 
   async function refreshPeopleCount() {
@@ -802,6 +830,7 @@
     route();
     if (!(state.tab === 'reports' && state.reportStatus === 'open')) refreshOpenCount();
     if (!(state.tab === 'people' && state.peopleStatus === 'open')) refreshPeopleCount();
+    if (!(state.tab === 'salon' && state.salonStatus === 'open')) refreshSalonCount();
   }
 
   function viewHeader(title, ...tools) {
@@ -1263,6 +1292,145 @@
       tone: copy.tone,
       onConfirm: async () => {
         await rpc('admin_resolve_user_reports', {
+          p_report_ids: row.open_report_ids ?? [],
+          p_action: action,
+          p_note: note.input.value.trim() || null,
+        });
+        toast(copy.done);
+        afterMutation();
+      },
+    });
+  }
+
+  // ─── Salon notları ────────────────────────────────────────────────────────
+
+  /**
+   * Web Pomi Salonu not panosundaki şikayetler (vaka = not). 3 ayrı kişi
+   * şikayet edince not otomatik gizlenir; burada "ihlal yok" notu geri açar,
+   * "notu kaldır" kalıcı gizler. Yazarı yasaklamak mevcut yasak akışıyla yapılır.
+   * Sunucu: `admin_list_salon_note_reports`, `admin_resolve_salon_note_reports`
+   * (pomi-legal/.github/salon-tools/sunucu/salon_notes_admin.sql). Eski notları
+   * `purge-salon-notes` işi siler (7 gün; şikayeti incelenmemiş not silinmez).
+   */
+  async function loadSalon() {
+    const token = ++viewToken;
+    const statuses = [['open', 'Açık'], ['resolved', 'Çözülen'], ['all', 'Tümü']];
+    const segmented = h('div', { class: 'segmented', role: 'group', 'aria-label': 'Durum' },
+      statuses.map(([id, label]) => h('button', {
+        type: 'button',
+        class: 'seg',
+        'aria-pressed': String(state.salonStatus === id),
+        text: label,
+        onclick: () => {
+          if (state.salonStatus === id) return;
+          state.salonStatus = id;
+          loadSalon();
+        },
+      })));
+    const list = h('div', { class: 'list', 'aria-busy': 'true' }, h('p', { class: 'muted', text: 'Yükleniyor…' }));
+    const usage = h('p', { class: 'muted small' });
+    view().replaceChildren(
+      viewHeader('Salon notları', segmented, button('Yenile', () => loadSalon())),
+      h('p', {
+        class: 'muted small',
+        text: 'Web salonundaki not panosuna gelen şikayetler. 3 ayrı kişi şikayet ederse not otomatik gizlenir; '
+          + '"İhlal yok" notu geri açar. Notlar 7 gün sonra kendiliğinden silinir.',
+      }),
+      usage,
+      list);
+    showSalonUsage(usage);
+
+    let rows;
+    try {
+      rows = await rpc('admin_list_salon_note_reports', { p_status: state.salonStatus, p_limit: 200 });
+    } catch (err) {
+      if (token === viewToken) list.replaceChildren(errorState(err, () => loadSalon()));
+      return;
+    }
+    if (token !== viewToken) return;
+    if (state.salonStatus === 'open') setSalonCount(rows.length);
+    list.removeAttribute('aria-busy');
+    list.replaceChildren(...(rows.length
+      ? rows.map((row) => salonCard(row))
+      : [emptyState(state.salonStatus === 'open' ? 'Açık salon notu şikayeti yok. 🎉' : 'Kayıt yok.')]));
+  }
+
+  /** Web salonunun son 7 günlük toplamları (kimliksiz sayaç, `salon_web_stats`). */
+  async function showSalonUsage(target) {
+    const labels = [['view', 'görüntülenme'], ['ios', 'App Store tıklaması'], ['android', 'Play tıklaması'],
+      ['timer', 'sayaç başlatma'], ['login_google', 'Google girişi'], ['login_email', 'e-posta girişi']];
+    try {
+      const rows = await rpc('admin_salon_web_stats', { p_days: 7 });
+      const totals = Object.fromEntries(rows.map((r) => [r.event, r.total]));
+      target.textContent = `Son 7 gün: ${labels.map(([id, label]) => `${totals[id] ?? 0} ${label}`).join(' · ')}`;
+    } catch {
+      // Ölçüm kritik değil; şikayet listesi onsuz da çalışır.
+    }
+  }
+
+  function salonCard(row) {
+    const open = row.open_count > 0;
+    const head = h('div', { class: 'chips' },
+      open
+        ? slaChip(row.first_open_at)
+        : h('span', { class: 'chip chip-done', text: SALON_RESOLUTIONS[row.resolution] ?? 'Çözüldü' }),
+      h('span', { class: 'chip', text: `${row.report_count} şikayet` }),
+      row.auto_hidden ? h('span', { class: 'chip chip-warn', text: 'Otomatik gizlendi' }) : null,
+      row.note_hidden && !row.auto_hidden ? h('span', { class: 'chip chip-soft', text: 'Gizli' }) : null);
+
+    const meta = h('dl', { class: 'meta' },
+      metaItem('Not', h('strong', { text: row.body })),
+      metaItem('Yazar', row.author_name ?? 'Silinmiş hesap', ' ', banBadge(row.author_banned, null)),
+      metaItem('Şikayet eden', (row.reporter_names ?? []).filter(Boolean).join(', ') || '—'),
+      (row.reasons ?? []).length ? metaItem('Gerekçe', row.reasons.join(' · ')) : null,
+      metaItem('Not tarihi', formatDate(row.note_created_at)),
+      metaItem('Son şikayet', `${formatDate(row.last_reported_at)} · ${ago(row.last_reported_at)}`),
+      !open && row.reviewed_at ? metaItem('İncelendi', formatDate(row.reviewed_at)) : null);
+
+    const actions = h('div', { class: 'actions' });
+    if (open) {
+      actions.append(
+        button('İhlal yok', () => resolveSalonDialog(row, 'dismiss')),
+        button('Notu kaldır', () => resolveSalonDialog(row, 'remove'), 'warn'));
+    }
+    if (row.author_id) {
+      actions.append(row.author_banned
+        ? button('Yasağı kaldır', () => unbanDialog(row.author_id, row.author_name))
+        : button('Yazarı yasakla', () => banDialog({ userId: row.author_id, name: row.author_name }), 'danger'));
+    }
+    return h('article', { class: `card case${open ? ' is-open' : ''}` }, head, meta, actions);
+  }
+
+  function resolveSalonDialog(row, action) {
+    const note = textArea('salon-resolve-note', 'Not (isteğe bağlı)', {
+      help: 'Yalnız panelde ve işlem kaydında görünür; kullanıcıya gösterilmez.',
+    });
+    const copy = {
+      dismiss: {
+        title: 'İhlal yok',
+        intro: 'Şikayetler kapatılır. Otomatik gizlenen not panoya geri döner; yazarın kendi sildiği not dönmez.',
+        confirm: 'Kapat',
+        tone: 'primary',
+        done: 'Şikayet kapatıldı',
+      },
+      remove: {
+        title: 'Not kaldırılsın mı?',
+        intro: 'Not panodan kalıcı olarak gizlenir ve şikayetler kapatılır. Yazara bir şey olmaz; '
+          + 'gerekirse ardından "Yazarı yasakla" ile yasak verebilirsin.',
+        confirm: 'Notu kaldır',
+        tone: 'warn',
+        done: 'Not kaldırıldı',
+      },
+    }[action];
+
+    openDialog({
+      title: copy.title,
+      intro: copy.intro,
+      fields: [note.wrap],
+      confirmText: copy.confirm,
+      tone: copy.tone,
+      onConfirm: async () => {
+        await rpc('admin_resolve_salon_note_reports', {
           p_report_ids: row.open_report_ids ?? [],
           p_action: action,
           p_note: note.input.value.trim() || null,

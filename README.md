@@ -23,6 +23,13 @@ ana repoda: `pomi/docs/MODERATION.md`.
   olarak kapanır). Sunucu:
   `pomi/supabase/migrations/20261126130000_user_reports_and_block_cleanup.sql`
   (önce migration push, sonra panel; push edilmeden sekme hata gösterir).
+- **Salon notları:** web Pomi Salonu not panosuna gelen şikayetler (vaka = not).
+  3 ayrı kişi şikayet edince not otomatik gizlenir; "ihlal yok" geri açar, "notu
+  kaldır" kalıcı gizler, "yazarı yasakla" mevcut yasak akışını açar. Notlar
+  `purge-salon-notes` işiyle 7 gün sonra silinir (incelenmemiş şikayeti olan not
+  silinmez). Sunucu: `pomi-legal/.github/salon-tools/sunucu/salon_notes.sql` ve
+  `salon_notes_admin.sql`. Sekmenin üstünde web salonunun son 7 günlük
+  görüntülenme ve mağaza tıklaması toplamları görünür (`salon_web_stats.sql`).
 - **İşlemler:** ihlal yok · mesajı kaldır · gönderen yasakla (24 saat / 7 gün /
   30 gün / kalıcı, gerekçe zorunlu ve kullanıcıya gösterilir) · yasağı kaldır.
 - **Paylaşım ödülü:** "Pomi'yi paylaş, 1 ay PRO" başvuruları. 1 haftalık
