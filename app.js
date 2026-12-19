@@ -700,6 +700,7 @@
     ['marks', 'Bahçe işaretleri'],
     ['updates', 'Güncelleme kapısı'],
     ['users', 'Kullanıcılar'],
+    ['countries', 'Ülkeler'],
     ['log', 'İşlem kaydı'],
   ];
   const VIEWS = {
@@ -714,6 +715,7 @@
     marks: () => loadMarks(),
     updates: () => loadUpdateGate(),
     users: () => renderUsers(),
+    countries: () => loadCountries(),
     log: () => loadLog(),
   };
 
@@ -2477,16 +2479,21 @@
       h('h3', { class: 'ban-section-title', text: 'Günlük sayaç (tüm sürümler)' }),
       list);
 
-    const [detailRes, aggRes] = await Promise.allSettled([
+    const [detailRes, aggRes, resolutionRes] = await Promise.allSettled([
       rpc('admin_list_update_gate_report_details', { p_days: 14 }),
       rpc('admin_list_update_gate_reports', { p_days: 14 }),
+      rpc('admin_update_gate_resolutions', { p_days: 14 }),
     ]);
     if (token !== viewToken) return;
 
     details.removeAttribute('aria-busy');
     if (detailRes.status === 'fulfilled') {
+      // Durum alınamazsa (RPC henüz yoksa) kartlar etiketsiz gösterilir.
+      const resolutions = new Map(resolutionRes.status === 'fulfilled'
+        ? resolutionRes.value.map((item) => [item.report_id, item])
+        : []);
       details.replaceChildren(...(detailRes.value.length
-        ? detailRes.value.map(updateGateDetailCard)
+        ? detailRes.value.map((row) => updateGateDetailCard(row, resolutions.get(row.id)))
         : [emptyState('Son 14 günde tanılı rapor yok.')]));
     } else {
       details.replaceChildren(errorState(detailRes.reason, () => loadUpdateGate()));
@@ -2502,7 +2509,23 @@
     }
   }
 
-  function updateGateDetailCard(row) {
+  function updateGateStatusChip(resolution) {
+    if (!resolution) return null;
+    if (resolution.updated_version) {
+      return h('span', {
+        class: 'chip chip-small chip-ok',
+        text: `Güncelledi · ${resolution.updated_version.split('+')[0]}`,
+        title: `Güncel sürümde ilk görülme: ${formatDate(resolution.updated_at)}`,
+      });
+    }
+    return h('span', {
+      class: 'chip chip-small chip-danger',
+      text: 'Güncelleme görülmedi',
+      title: 'Rapordan sonra güncel sürümden olay gelmedi. Kullanıcı henüz açmamış ya da analitiği kapalı olabilir.',
+    });
+  }
+
+  function updateGateDetailCard(row, resolution) {
     const d = row.diagnostics ?? {};
     const [kindLabel, kindTone] = UPDATE_GATE_KINDS[row.kind] ?? [row.kind, 'chip-soft'];
     const [causeLabel, causeTone, causeHint] = diagnoseUpdateGate(row);
@@ -2523,7 +2546,8 @@
         row.country ? h('span', { class: 'chip chip-small chip-soft', text: row.country }) : null,
         row.install_report_count > 1
           ? h('span', { class: 'chip chip-small chip-soft', text: `aynı cihazdan ${row.install_report_count} rapor` })
-          : null),
+          : null,
+        updateGateStatusChip(resolution)),
       h('p', null,
         h('span', { class: `chip ${causeTone}`, text: `Muhtemel neden: ${causeLabel}` })),
       h('p', { class: 'muted small', text: causeHint }),
@@ -2554,6 +2578,78 @@
       h('p', { class: 'muted small' },
         `Gün: ${row.day} · İlk: ${formatDate(row.first_seen_at)} · Son: ${formatDate(row.last_seen_at)}`),
       row.last_detail ? h('p', { class: 'muted small', text: `Ayrıntı: ${row.last_detail}` }) : null);
+  }
+
+  // ─── Ülkeler ──────────────────────────────────────────────────────────────
+
+  const countryNames = new Intl.DisplayNames(['tr'], { type: 'region' });
+  const countryName = (code) => {
+    try { return countryNames.of(code) ?? code; } catch { return code; }
+  };
+  const countText = (n) => Number(n).toLocaleString('tr-TR');
+  // Renk kademesi: 1–9, 10–99, 100–999, 1000+.
+  const countLevel = (n) => Math.min(4, String(Math.max(1, Number(n))).length);
+
+  async function loadCountries() {
+    const token = ++viewToken;
+    const body = h('div', { class: 'stack', 'aria-busy': 'true' }, h('p', { class: 'muted', text: 'Yükleniyor…' }));
+    view().replaceChildren(
+      viewHeader('Ülkeler', button('Yenile', () => loadCountries())),
+      h('p', {
+        class: 'muted small',
+        text: 'Kayıtlı hesaplar, profildeki ülkeye göre. Ülke belirlenmemiş hesaplar varsayılan olarak Türkiye '
+          + 'sayılır; bu yüzden şehir seçmiş olanlar (ülkesi kesin) ayrıca gösterilir.',
+      }),
+      body);
+
+    let rows;
+    try {
+      rows = await rpc('admin_country_counts');
+    } catch (err) {
+      if (token === viewToken) body.replaceChildren(errorState(err, () => loadCountries()));
+      return;
+    }
+    if (token !== viewToken) return;
+    body.removeAttribute('aria-busy');
+
+    const total = rows.reduce((sum, row) => sum + Number(row.total), 0);
+    const table = h('table', { class: 'country-table' },
+      h('thead', null, h('tr', null,
+        ['Ülke', 'Kullanıcı', 'Pay', 'Şehir seçmiş'].map((text) => h('th', { scope: 'col', text })))),
+      h('tbody', null, rows.map((row) => h('tr', null,
+        h('th', { scope: 'row', text: countryName(row.country_code) }),
+        h('td', { text: countText(row.total) }),
+        h('td', { text: total ? `%${(Number(row.total) * 100 / total).toLocaleString('tr-TR', { maximumFractionDigits: 1 })}` : '—' }),
+        h('td', { text: countText(row.with_city) })))));
+    const map = worldMap(rows);
+    body.replaceChildren(
+      h('p', null, h('strong', { text: `${countText(total)} hesap · ${rows.length} ülke` })),
+      ...(map ? [map] : []),
+      h('div', { class: 'card' }, rows.length ? table : emptyState('Kayıt yok.')));
+  }
+
+  /** world-map.js yüklüyse ({ viewBox, countries: { TR: { d, x, y } } }) harita çizer. */
+  function worldMap(rows) {
+    const world = window.POMI_WORLD;
+    if (!world) return null;
+    const byCode = new Map(rows.map((row) => [row.country_code, Number(row.total)]));
+    const svg = (tag, attrs, text) => {
+      const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
+      for (const [key, value] of Object.entries(attrs)) el.setAttribute(key, value);
+      if (text !== undefined) el.textContent = text;
+      return el;
+    };
+    const root = svg('svg', { viewBox: world.viewBox, class: 'world-map', role: 'img', 'aria-label': 'Ülkelere göre kullanıcı haritası; sayılar aşağıdaki tabloda' });
+    const labels = [];
+    for (const [code, shape] of Object.entries(world.countries)) {
+      const n = byCode.get(code);
+      const path = svg('path', { d: shape.d, class: n ? `land level-${countLevel(n)}` : 'land' });
+      path.append(svg('title', {}, `${countryName(code)}: ${countText(n ?? 0)}`));
+      root.append(path);
+      if (n) labels.push(svg('text', { x: shape.x, y: shape.y, class: 'map-label' }, countText(n)));
+    }
+    root.append(...labels);
+    return h('div', { class: 'card' }, root);
   }
 
   // ─── İşlem kaydı ──────────────────────────────────────────────────────────
